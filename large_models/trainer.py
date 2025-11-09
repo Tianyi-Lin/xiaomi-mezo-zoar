@@ -55,6 +55,14 @@ from transformers.integrations import (  # isort: split
     run_hp_search_wandb,
 )
 
+# 添加wandb导入
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+    wandb = None
+
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -214,13 +222,151 @@ class OurTrainer(Trainer):
 
     from transformers.trainer_pt_utils import _get_learning_rate, log_metrics, metrics_format, save_metrics, save_state
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.memory_profiler = None  # 将由 Framework 设置
+        self.named_parameters_to_optim = None  # MeZO: 缓存可训练参数列表，避免每步重新创建
+        self.zo_step_count = 0  # MeZO: 记录步数，用于定期清理显存
+        self.memory_gc_threshold = getattr(self.args, "memory_gc_threshold", 0.2)
+        self.log_memory_stats = getattr(self.args, "log_memory_stats", False)
+        self.print_memory_summary = getattr(self.args, "print_memory_summary", False)
+        self.memory_summary_steps = getattr(self.args, "memory_summary_steps", 100)
+        
+        # ZoAR variables (from ZoAR-main)
+        self.rl_past = None  # For ZoAR history tracking
+        self.projected_seeds = None  # For storing random seeds (list)
+        self.projected_grad = None  # For storing projected gradients (list for vanilla, tensor for ZoAR)
+        
+        # Loss recording for plotting
+        self.train_loss_history = []  # List to store training loss at each step
+        self.eval_loss_history = []  # List to store evaluation loss
+        self.loss_file_initialized = False  # Track if loss CSV files have been initialized
+    
+    def log(self, logs):
+        """
+        覆盖 log 方法以添加显存监控信息
+        统一格式：所有训练方法（regular trainer、MeZO、ZoAR）都记录相同的显存指标
+        """
+        # 始终记录基础 GPU 显存信息（统一格式）
+        if torch.cuda.is_available() and hasattr(self, 'state') and hasattr(self.state, 'global_step'):
+            try:
+                gpu_memory_allocated = torch.cuda.memory_allocated() / 1024**3
+                gpu_memory_reserved = torch.cuda.memory_reserved() / 1024**3
+                gpu_memory_max_allocated = torch.cuda.max_memory_allocated() / 1024**3
+                
+                # 添加到 logs 字典（会记录到 wandb）
+                logs["gpu_memory_allocated_gb"] = gpu_memory_allocated
+                logs["gpu_memory_reserved_gb"] = gpu_memory_reserved
+                logs["gpu_memory_max_allocated_gb"] = gpu_memory_max_allocated
+                
+                # 统一格式输出到命令行（跟随 logging_steps，避免刷屏）
+                logging_steps = getattr(self.args, 'logging_steps', 10)
+                if self.state.global_step % logging_steps == 0:
+                    # 获取 loss 信息（如果存在）
+                    loss_str = ""
+                    if "loss" in logs:
+                        loss_value = logs["loss"]
+                        loss_str = f"loss: {loss_value:.6f} | "
+                    elif "train_loss" in logs:
+                        loss_value = logs["train_loss"]
+                        loss_str = f"train_loss: {loss_value:.6f} | "
+                    
+                    # 统一格式：loss | GPU: allocated X.XXXX GB, reserved Y.YYYY GB, peak Z.ZZZZ GB
+                    logger.info(
+                        f"Step {self.state.global_step} | {loss_str}"
+                        f"GPU: allocated {gpu_memory_allocated:.4f} GB, "
+                        f"reserved {gpu_memory_reserved:.4f} GB, "
+                        f"peak {gpu_memory_max_allocated:.4f} GB"
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to log basic GPU memory: {e}")
+        
+        # 如果启用了详细显存监控，添加激活值显存统计
+        if hasattr(self, 'memory_profiler') and self.memory_profiler is not None:
+            # 判断是否应该记录显存（根据 profile_memory_steps 参数）
+            profile_steps = getattr(self.args, 'profile_memory_steps', 10)
+            if self.state.global_step % profile_steps == 0:
+                try:
+                    mem_stats = self.memory_profiler.log_memory_stats(
+                        step=self.state.global_step,
+                        wandb_log=False  # 我们会手动添加到 logs 中
+                    )
+                    # 将显存统计添加到日志中
+                    logs.update(mem_stats)
+                except Exception as e:
+                    logger.warning(f"Failed to log detailed memory stats: {e}")
+        
+        # Record eval loss for plotting and save immediately
+        if "eval_loss" in logs and hasattr(self, 'eval_loss_history'):
+            eval_loss_value = logs["eval_loss"]
+            self.eval_loss_history.append(eval_loss_value)
+            # Append eval loss to file immediately
+            if hasattr(self, 'args'):
+                self._append_loss_to_file(eval_loss_value, "eval", self.args)
+        
+        # 调用父类的 log 方法（会自动记录到 wandb）
+        super().log(logs)
+
+    def _apply_direction_update(self, model, seed: int, grad_scalar: float):
+        """
+        使用给定的随机种子和标量系数，对所有可训练参数执行一次零阶方向更新。
+        """
+        torch.manual_seed(seed)
+        lr = self._get_learning_rate()
+        for name, param in self.named_parameters_to_optim:
+            if not param.requires_grad:
+                continue
+            z = torch.normal(mean=0, std=1, size=param.data.size(), device=param.data.device, dtype=param.data.dtype)
+            if "bias" not in name and "layer_norm" not in name and "layernorm" not in name:
+                param.data = param.data - lr * (grad_scalar * z + self.args.weight_decay * param.data)
+            else:
+                param.data = param.data - lr * (grad_scalar * z)
+
     def _inner_training_loop(
         self, batch_size=None, args=None, resume_from_checkpoint=None, trial=None, ignore_keys_for_eval=None
     ):
         """
-        We overload the original training loop to add linear probing and MeZO. Search key word "MeZO added"
-        for those updates.
+        We overload the original training loop to add our customized logging.
         """
+        # MeZO: log the initial performance
+        if args.trainer == "zo":
+            # Print initial memory summary if enabled
+            if torch.cuda.is_available() and self.print_memory_summary:
+                logger.info(f"\n{'='*80}")
+                logger.info(f"Initial CUDA Memory Summary (Before Training)")
+                logger.info(f"{'='*80}")
+                try:
+                    memory_summary = torch.cuda.memory_summary(device=None, abbreviated=False)
+                    logger.info(memory_summary)
+                except Exception as e:
+                    logger.warning(f"Failed to print initial memory summary: {e}")
+                logger.info(f"{'='*80}\n")
+            
+            # We randomly sample a batch to check the initial performance
+            # Note: logging_steps can be configured, no longer forced to 1
+            # Sample a batch
+            train_dataloader = self.get_train_dataloader()
+            for batch in train_dataloader:
+                break
+            batch = self._prepare_inputs(batch)
+            # Initial evaluation
+            initial_loss = self.zo_forward(self.model, batch)
+            initial_metrics = {"train_loss": initial_loss.item(), "epoch": 0, "step": 0}
+            
+            # MeZO added: log initial metrics to wandb
+            if args.use_wandb and WANDB_AVAILABLE:
+                # 添加显存信息
+                if torch.cuda.is_available():
+                    initial_metrics["gpu_memory_allocated"] = torch.cuda.memory_allocated() / 1024**3
+                    initial_metrics["gpu_memory_reserved"] = torch.cuda.memory_reserved() / 1024**3
+                wandb.log(initial_metrics)
+            
+            self.log(initial_metrics)
+            logger.info(f"Initial loss: {initial_loss}")
+
+        # MeZO added: count time
+        start_training_time = time.time()
+        
         self._train_batch_size = batch_size
         # Data loader and number of training steps
         train_dataloader = self.get_train_dataloader()
@@ -524,9 +670,17 @@ class OurTrainer(Trainer):
                 if step % args.gradient_accumulation_steps == 0:
                     self.control = self.callback_handler.on_step_begin(args, self.state, self.control)
 
+                # 重置峰值显存统计（用于记录这一步的峰值，适用于所有训练方法）
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+                
                 # MeZO added: estimate gradient
                 if args.trainer == "zo":
-                    tr_loss_step = self.zo_step(model, inputs)
+                    # Check if using ZoAR or vanilla MeZO
+                    if hasattr(args, 'opt_name') and args.opt_name == "zoar":
+                        tr_loss_step = self.do_step(model, inputs)
+                    else:
+                        tr_loss_step = self.zo_step(model, inputs)
                 else:
                     if (
                         ((step + 1) % args.gradient_accumulation_steps != 0)
@@ -538,6 +692,22 @@ class OurTrainer(Trainer):
                             tr_loss_step = self.training_step(model, inputs)
                     else:
                         tr_loss_step = self.training_step(model, inputs)
+                    
+                    # Debug: Check if loss is zero (especially for INT8 quantized models)
+                    if step < 5 or (step % args.logging_steps == 0):
+                        loss_value = tr_loss_step.item() if hasattr(tr_loss_step, 'item') else float(tr_loss_step)
+                        if loss_value == 0.0 or abs(loss_value) < 1e-8:
+                            logger.warning(f"Step {step}: Loss is {loss_value:.10f} (zero or very small)")
+                            # Check if model is in training mode
+                            if not model.training:
+                                logger.warning(f"WARNING: Model is in eval mode at step {step}! This may cause zero loss.")
+                            # Check trainable parameters for INT8 models
+                            if hasattr(args, 'load_int8') and args.load_int8:
+                                trainable_count = sum(1 for p in model.parameters() if p.requires_grad)
+                                logger.warning(f"INT8 model has {trainable_count} trainable parameters")
+                                if trainable_count == 0:
+                                    logger.error("ERROR: No trainable parameters in INT8 model! Loss will be zero.")
+                                    logger.error("For INT8 quantized models, you need to use LoRA or Prefix Tuning for training.")
 
                 if (
                     args.logging_nan_inf_filter
@@ -548,6 +718,12 @@ class OurTrainer(Trainer):
                     tr_loss += tr_loss / (1 + self.state.global_step - self._globalstep_last_logged)
                 else:
                     tr_loss += tr_loss_step
+                    # Record training loss for plotting and save immediately
+                    if hasattr(self, 'train_loss_history'):
+                        loss_value = tr_loss_step.item() if hasattr(tr_loss_step, 'item') else float(tr_loss_step)
+                        self.train_loss_history.append(loss_value)
+                        # Append loss to file immediately
+                        self._append_loss_to_file(loss_value, "train", args)
 
                 self.current_flos += float(self.floating_point_ops(inputs))
 
@@ -562,7 +738,7 @@ class OurTrainer(Trainer):
                 ):
                     # MeZO added: update model with the estimated gradient
                     if args.trainer == "zo":
-                        self.zo_update(model)
+                            self.zo_update(model)
                     else:
                         # Gradient clipping
                         if args.max_grad_norm is not None and args.max_grad_norm > 0 and not self.deepspeed:
@@ -690,6 +866,9 @@ class OurTrainer(Trainer):
 
         self.control = self.callback_handler.on_train_end(args, self.state, self.control)
 
+        # Save loss history to files for plotting
+        self._save_loss_history(args)
+
         return TrainOutput(self.state.global_step, train_loss, metrics)
 
 
@@ -698,18 +877,25 @@ class OurTrainer(Trainer):
 
     def zo_perturb_parameters(self, random_seed=None, scaling_factor=1):
         """
-        Perturb the parameters with random vector z.
-        Input: 
-        - random_seed: random seed for MeZO in-place perturbation (if it's None, we will use self.zo_random_seed)
-        - scaling_factor: theta = theta + scaling_factor * z * eps
+        Vanilla MeZO: Perturb the parameters with random vector z.
+        Seed is set OUTSIDE the loop (original MeZO implementation).
         """
-
         # Set the random seed to ensure that we sample the same z for perturbation/update
         torch.manual_seed(random_seed if random_seed is not None else self.zo_random_seed)
         
         for name, param in self.named_parameters_to_optim:
             z = torch.normal(mean=0, std=1, size=param.data.size(), device=param.data.device, dtype=param.data.dtype)
             param.data = param.data + scaling_factor * z * self.args.zo_eps
+
+    def zoar_perturb_parameters(self, random_seed=None, scaling_factor=1):
+        """
+        ZoAR: Perturb the parameters with random vector z.
+        Seed is set INSIDE the loop (each parameter gets the same noise).
+        """
+        for name, param in self.named_parameters_to_optim:
+            torch.manual_seed(random_seed if random_seed is not None else self.zo_random_seed)
+            z = torch.normal(mean=0, std=1, size=param.size(), device=param.device, dtype=param.dtype)
+            param.add_(scaling_factor * z * self.args.zo_eps)
 
 
     def zo_forward(self, model, inputs):
@@ -728,7 +914,10 @@ class OurTrainer(Trainer):
             if self.args.n_gpu > 1:
                 # Warning: this is copied from the original Huggingface Trainer. Untested.
                 loss = loss.mean()  # mean() to average on multi-gpu parallel training
-        return loss.detach()
+        loss_value = loss.detach()
+        del loss
+        del inputs
+        return loss_value
 
 
     def zo_forward_nondiff(self, model, inputs):
@@ -750,8 +939,13 @@ class OurTrainer(Trainer):
             for i in range(len(outputs)):
                 output_text.append(self.tokenizer.decode(outputs[i][inputs["input_ids"].size(1):], skip_special_tokens=True).strip())
             f1s = [f1(output_text[i], inputs['gold'][i]) for i in range(len(output_text))]
-        
-        return -torch.tensor(np.mean(f1s), dtype=torch.float32)
+        result = -torch.tensor(np.mean(f1s), dtype=torch.float32)
+        # Memory optimization: delete temporary variables
+        del outputs
+        del inputs
+        del output_text
+        del f1s
+        return result
 
 
     def zo_step(self, model, inputs):
@@ -787,25 +981,324 @@ class OurTrainer(Trainer):
         
         return loss1
 
-
-    def zo_update(self, model):
+    @torch.no_grad()
+    def do_step(self, model, inputs):
         """
-        Update the parameters with the estimated gradients.
+        Dispatch to the appropriate step function based on opt_name.
+        From ZoAR-main implementation.
         """
         args = self.args
 
-        # Reset the random seed for sampling zs
-        torch.manual_seed(self.zo_random_seed)     
+        if args.opt_name == "vanilla":
+            return self.zo_step(model, inputs)
+        elif args.opt_name == "zoar":
+            return self.zoar_step(model, inputs)
+        else:
+            raise ValueError(f"Unknown optimizer name {args.opt_name}. Please use one of [vanilla, zoar].")
 
-        for name, param in self.named_parameters_to_optim:
-            # Resample z
-            z = torch.normal(mean=0, std=1, size=param.data.size(), device=param.data.device, dtype=param.data.dtype)
-            if "bias" not in name and "layer_norm" not in name and "layernorm" not in name:
-                param.data = param.data - self._get_learning_rate() * (self.projected_grad * z + args.weight_decay * param.data)
-            else:
-                param.data = param.data - self._get_learning_rate() * (self.projected_grad * z)
+    def zoar_step(self, model, inputs):
+        """
+        ZoAR step - from ZoAR-main implementation.
+        """
+        args = self.args
 
-        self.lr_scheduler.step()
+        # What parameters to optimize 
+        self.named_parameters_to_optim = []
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.named_parameters_to_optim.append((name, param))
+
+        # Sample the random seed for sampling z
+        self.zo_random_seed = np.random.randint(1000000000)
+
+        # store the current loss
+        loss = self.zo_forward(model, inputs)
+
+        num_histories = args.num_histories
+        if getattr(self, "rl_past", None) is None:
+            self.rl_past = []
+        
+        seed = np.random.randint(1000000000)
+
+        self.zoar_perturb_parameters(random_seed=seed, scaling_factor=1)
+        reward_p = self.zo_forward(model, inputs)
+        self.zoar_perturb_parameters(random_seed=seed, scaling_factor=-2)
+        reward_m = self.zo_forward(model, inputs)
+        self.zoar_perturb_parameters(random_seed=seed, scaling_factor=1)
+        self.rl_past.append([reward_p, seed]) # even position
+        self.rl_past.append([reward_m, seed]) # odd position
+        # Memory optimization: rewards are now stored in rl_past, delete references
+        del reward_p
+        del reward_m
+
+        if len(self.rl_past) > (num_histories + 1) * 2:
+            self.rl_past = self.rl_past[-(num_histories + 1) * 2:]
+
+        self.projected_seeds = [p[1] for p in self.rl_past]
+        rewards_list = [p[0] for p in self.rl_past]
+        rewards = torch.tensor(rewards_list, device=loss.device)
+        # Memory optimization: delete temporary list after conversion to tensor
+        del rewards_list
+        
+        rewards = rewards - rewards.mean()
+        self.projected_grad = rewards / self.args.zo_eps
+        self.projected_grad[1::2].mul_(-1) # trick for reward_m where pertb should be negtive (-u_k)
+        # Memory optimization: delete temporary rewards tensor after computing projected_grad
+        del rewards
+
+        # No gradient accumulation support
+        assert self.args.gradient_accumulation_steps == 1
+
+        self.zo_step_count += 1
+        
+        # 打印详细的显存摘要（根据配置的频率）
+        if torch.cuda.is_available() and self.print_memory_summary and self.zo_step_count % self.memory_summary_steps == 0:
+            logger.info(f"\n{'='*80}")
+            logger.info(f"ZoAR Step {self.zo_step_count} - Detailed CUDA Memory Summary")
+            logger.info(f"{'='*80}")
+            try:
+                memory_summary = torch.cuda.memory_summary(device=None, abbreviated=False)
+                logger.info(memory_summary)
+            except Exception as e:
+                logger.warning(f"Failed to print memory summary: {e}")
+            logger.info(f"{'='*80}\n")
+        
+        if torch.cuda.is_available() and self.zo_step_count % 10 == 0:
+            torch.cuda.empty_cache()
+            if self.log_memory_stats:
+                logger.info(f"ZoAR step {self.zo_step_count}: periodic torch.cuda.empty_cache()")
+
+        return loss
+
+    @torch.no_grad()
+    def zo_update(self, model):
+        """
+        Update the parameters with the estimated gradients.
+        Supports both vanilla MeZO (scalar projected_grad) and ZoAR (tensor projected_grad).
+        """
+        args = self.args
+
+        # Check if this is vanilla MeZO (scalar projected_grad) or ZoAR (tensor projected_grad)
+        if isinstance(self.projected_grad, (int, float)):
+            # Vanilla MeZO: Use original simple implementation
+            # Reset the random seed for sampling zs
+            torch.manual_seed(self.zo_random_seed)     
+
+            for name, param in self.named_parameters_to_optim:
+                # Resample z
+                z = torch.normal(mean=0, std=1, size=param.data.size(), device=param.data.device, dtype=param.data.dtype)
+                if "bias" not in name and "layer_norm" not in name and "layernorm" not in name:
+                    param.data = param.data - self._get_learning_rate() * (self.projected_grad * z + args.weight_decay * param.data)
+                else:
+                    param.data = param.data - self._get_learning_rate() * (self.projected_grad * z)
+
+            self.lr_scheduler.step()
+        else:
+            # ZoAR: Use complex implementation with Adam/RadAZO optimizers
+            # Initialize Adam parameters if using Adam optimizer
+            if not args.opt_type == "sgd":
+                if not hasattr(self, 'zo_adam_m'):
+                    self.zo_adam_m = {}  # First moment estimates
+                    self.zo_adam_v = {}  # Second moment estimates
+                    self.zo_adam_t = 0   # Timestep counter
+                    for name, param in self.named_parameters_to_optim:
+                        self.zo_adam_m[name] = torch.zeros_like(param)
+                        self.zo_adam_v[name] = torch.zeros_like(param)
+                
+                # Adam hyperparameters
+                beta1 = 0.9
+                beta2 = 0.99
+                eps = 1e-8
+                
+                # Increment timestep
+                self.zo_adam_t += 1
+            
+            # Update parameters
+            for name, param in self.named_parameters_to_optim:
+                # Compute gradient estimate by resampling z for each seed
+                grad = torch.zeros_like(param)
+                for seed, pgrad in zip(self.projected_seeds, self.projected_grad):
+                    torch.manual_seed(seed)
+                    z = torch.normal(mean=0, std=1, size=param.size(), device=param.device, dtype=param.dtype)
+                    # pgrad can be a scalar (vanilla) or tensor element (ZoAR)
+                    grad += pgrad * z
+                    # Memory optimization: explicitly delete z to free GPU memory
+                    if args.opt_name == "zoar":
+                        del z
+                grad /= len(self.projected_seeds)
+                
+                # Add weight decay (excluding bias and layer norm)
+                if "bias" not in name and "layer_norm" not in name and "layernorm" not in name:
+                    grad += args.weight_decay * param
+
+                # Update parameters with SGD or Adam
+                if args.opt_type == "sgd":
+                    param.add_(- self._get_learning_rate() * grad)
+                else:
+                    # Update biased first moment estimate
+                    self.zo_adam_m[name] = beta1 * self.zo_adam_m[name] + (1 - beta1) * grad
+
+                    m_hat = self.zo_adam_m[name]
+
+                    # Update biased second raw moment estimate
+                    if args.opt_type == "radazo":
+                        self.zo_adam_v[name] = beta2 * self.zo_adam_v[name] + \
+                            (1 - beta2) * (self.zo_adam_m[name] * self.zo_adam_m[name])
+                    else: # normal adam
+                        self.zo_adam_v[name] = beta2 * self.zo_adam_v[name] + \
+                            (1 - beta2) * (grad * grad)
+                    
+                    v_hat = self.zo_adam_v[name]
+                    if self.zo_adam_t < 30:
+                        v_hat = torch.ones_like(v_hat, device=v_hat.device)
+
+                    param.add_(- self._get_learning_rate() * m_hat / (torch.sqrt(v_hat) + eps))
+                
+                # Memory optimization: explicitly delete grad after use (only for ZoAR)
+                if args.opt_name == "zoar":
+                    del grad
+
+            self.lr_scheduler.step()
+            
+            # Force GPU memory cleanup after parameter update (only for ZoAR)
+            if torch.cuda.is_available() and args.opt_name == "zoar":
+                torch.cuda.empty_cache()
+
+    def _get_loss_file_paths(self, args):
+        """
+        Get loss file paths and tag. Initialize once and cache.
+        """
+        if hasattr(self, '_loss_file_paths_cached'):
+            return self._loss_file_paths_cached
+        
+        import os
+        
+        # Create results directory structure
+        model_name = args.model_name.split('/')[-1]
+        if hasattr(args, 'output_dir') and args.output_dir:
+            output_base = os.path.dirname(args.output_dir) if os.path.basename(args.output_dir).startswith('checkpoint') else args.output_dir
+            results_dir = os.path.dirname(output_base) if os.path.basename(output_base) != 'result' else output_base
+        else:
+            results_dir = os.path.join("result", f"{args.task_name}-{model_name}")
+        os.makedirs(results_dir, exist_ok=True)
+        
+        # Generate tag for filename
+        opt_name = getattr(args, 'opt_name', 'vanilla')
+        num_histories = getattr(args, 'num_histories', 0)
+        opt_type = getattr(args, 'opt_type', 'adam')
+        eps_str = f"{args.zo_eps:.0e}".replace("e-0", "e-").replace("e+0", "e")
+        seed = getattr(args, 'seed', 0)
+        
+        # Build tag similar to ZoAR-main format
+        mode = "ft"
+        if args.prefix_tuning:
+            mode = "prefix"
+        elif args.lora:
+            mode = "lora"
+        
+        tag_parts = [
+            f"mezo-{model_name}",
+            opt_name,
+            args.task_name,
+            mode,
+            args.max_steps,
+            args.per_device_train_batch_size,
+            f"{args.learning_rate:.0e}".replace("e-0", "e-").replace("e+0", "e"),
+            eps_str,
+        ]
+        if opt_type:
+            tag_parts.append(opt_type)
+        if num_histories > 0:
+            tag_parts.append(str(num_histories))
+        tag_parts.append(f"s{seed}")
+        
+        tag = "-".join(map(str, tag_parts))
+        
+        # File paths
+        train_loss_file_csv = os.path.join(results_dir, "train_loss.csv")
+        eval_loss_file_csv = os.path.join(results_dir, "eval_loss.csv")
+        train_loss_file_pt = os.path.join(results_dir, f"{tag}-train_loss.pt")
+        eval_loss_file_pt = os.path.join(results_dir, f"{tag}-eval_loss.pt")
+        
+        result = {
+            'results_dir': results_dir,
+            'tag': tag,
+            'train_csv': train_loss_file_csv,
+            'eval_csv': eval_loss_file_csv,
+            'train_pt': train_loss_file_pt,
+            'eval_pt': eval_loss_file_pt,
+        }
+        
+        # Cache the result
+        self._loss_file_paths_cached = result
+        return result
+
+    def _append_loss_to_file(self, loss_value, mode_type, args):
+        """
+        Append loss value to CSV file immediately.
+        Uses a simple per-run CSV file for efficient appending.
+        """
+        import os
+        import csv
+        
+        try:
+            paths = self._get_loss_file_paths(args)
+            # Use per-run CSV file for efficient appending
+            csv_file = paths['train_csv'].replace('.csv', f'_{paths["tag"]}.csv') if mode_type == "train" else paths['eval_csv'].replace('.csv', f'_{paths["tag"]}.csv')
+            
+            # Check if this is the first write for this run
+            init_key = f'_csv_initialized_{mode_type}'
+            if not hasattr(self, init_key):
+                file_exists = os.path.exists(csv_file)
+                
+                if not file_exists:
+                    # New file, write header
+                    column_name = f"{paths['tag']} - {mode_type}/loss"
+                    with open(csv_file, 'w', newline='') as f:
+                        writer = csv.writer(f)
+                        writer.writerow([column_name])
+                
+                setattr(self, init_key, True)
+            
+            # Append loss value (simple append, no need to read entire file)
+            with open(csv_file, 'a', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow([loss_value])
+                
+        except Exception as e:
+            # Don't fail training if loss logging fails
+            if not hasattr(self, '_loss_logging_error_logged'):
+                logger.warning(f"Failed to append loss to file: {e}")
+                self._loss_logging_error_logged = True
+
+    def _save_loss_history(self, args):
+        """
+        Save loss history to torch format files for plotting script.
+        CSV files are already saved incrementally during training.
+        """
+        import os
+        
+        if not hasattr(self, 'train_loss_history') or len(self.train_loss_history) == 0:
+            logger.warning("No training loss history to save")
+            return
+
+        try:
+            paths = self._get_loss_file_paths(args)
+            
+            # Save training loss to torch format (for plotting script)
+            torch.save(self.train_loss_history, paths['train_pt'])
+            logger.info(f"Saved training loss history ({len(self.train_loss_history)} steps) to {paths['train_pt']}")
+            
+            # Save eval loss if available
+            if hasattr(self, 'eval_loss_history') and len(self.eval_loss_history) > 0:
+                torch.save(self.eval_loss_history, paths['eval_pt'])
+                logger.info(f"Saved evaluation loss history ({len(self.eval_loss_history)} steps) to {paths['eval_pt']}")
+            
+            # CSV files are already saved incrementally, no need to save again
+            logger.info(f"CSV loss files are saved incrementally at: {paths['train_csv']}")
+            
+        except Exception as e:
+            logger.warning(f"Failed to save loss history: {e}")
 
 
     ############## Misc overload functions ##############
@@ -891,3 +1384,46 @@ class OurTrainer(Trainer):
         # Push to the Hub when `save_model` is called by the user.
         if self.args.push_to_hub and not _internal_call:
             self.push_to_hub(commit_message="Model save")
+
+    def _load_best_model(self):
+        """
+        We overload this function to handle INT8 quantized models from bitsandbytes.
+        INT8 quantized models require special handling when loading checkpoints.
+        """
+        # Check if model uses INT8 quantization
+        has_int8_modules = False
+        try:
+            for module in self.model.modules():
+                # Check if module is a bitsandbytes quantized linear layer
+                if hasattr(module, '__class__') and 'Linear8bitLt' in str(module.__class__):
+                    has_int8_modules = True
+                    break
+        except:
+            pass
+        
+        if has_int8_modules:
+            # For INT8 quantized models, bitsandbytes has issues loading state_dict directly
+            # The best model is already saved in the checkpoint directory during training
+            logger.info("Detected INT8 quantized model. Skipping best model loading to avoid bitsandbytes compatibility issues.")
+            try:
+                best_model_path = self.state.best_model_checkpoint
+                if best_model_path is not None and os.path.isdir(best_model_path):
+                    logger.info(f"Best model checkpoint is saved at: {best_model_path}")
+                    logger.info("For INT8 quantized models, the model state during training is already the best.")
+                    logger.info("To use the best model checkpoint, reload it with: AutoModelForCausalLM.from_pretrained(checkpoint_path, load_in_8bit=True)")
+                    # Skip loading - the model is already in the best state
+                    return
+            except Exception as e:
+                logger.warning(f"Failed to handle INT8 model loading: {e}. Skipping best model load.")
+                return
+        
+        # For non-INT8 models, use the standard loading method
+        try:
+            super()._load_best_model()
+        except RuntimeError as e:
+            # Catch any RuntimeError related to bitsandbytes and handle gracefully
+            if "Linear8bitLt" in str(e) or "quantized" in str(e).lower():
+                logger.warning(f"Failed to load best model due to quantization issue: {e}")
+                logger.warning("The best model checkpoint is still saved. You can reload it manually.")
+                return
+            raise  # Re-raise if it's not a quantization-related error

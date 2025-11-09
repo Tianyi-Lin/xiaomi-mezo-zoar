@@ -66,21 +66,29 @@ def forward_wrap_with_option_len(self, input_ids=None, labels=None, option_len=N
         shift_labels[~mask] = 0 # So that it doesn't mess up with indexing
 
         selected_log_probs = torch.gather(log_probs, dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1) # (bsz x num_options, len)
-        selected_log_probs = (selected_log_probs * mask).sum(-1) / mask.sum(-1) # (bsz x num_options)
+        mask_sum = mask.sum(-1)  # 检查mask是否有有效token
+        # 防止除零错误
+        mask_sum = torch.clamp(mask_sum, min=1.0)
+        selected_log_probs = (selected_log_probs * mask).sum(-1) / mask_sum # (bsz x num_options)
 
         if any([x != num_options[0] for x in num_options]):
             # Multi choice tasks with different number of options
-            loss = 0
+            loss = torch.tensor(0.0, device=shift_logits.device, dtype=shift_logits.dtype)
             start_id = 0
             count = 0
             while start_id < len(num_options):
                 end_id = start_id + num_options[start_id]
                 _logits = selected_log_probs[start_id:end_id].unsqueeze(0) # (1, num_options)
                 _labels = labels[start_id:end_id][0].unsqueeze(0) # (1)
-                loss = loss_fct(_logits, _labels) + loss
+                _loss = loss_fct(_logits, _labels)
+                loss = _loss + loss
                 count += 1
                 start_id = end_id
-            loss = loss / count
+            if count > 0:
+                loss = loss / count
+            else:
+                logger.warning("Warning: count is 0 in loss calculation, setting loss to a small value")
+                loss = torch.tensor(1e-6, device=shift_logits.device, dtype=shift_logits.dtype)
         else:
             num_options = num_options[0]
             selected_log_probs = selected_log_probs.view(-1, num_options) # (bsz, num_options)
@@ -88,6 +96,18 @@ def forward_wrap_with_option_len(self, input_ids=None, labels=None, option_len=N
             loss = loss_fct(selected_log_probs, labels)
     else:
         loss = loss_fct(shift_logits.view(-1, self.config.vocab_size), shift_labels.view(-1))
+    
+    # 调试：检查loss是否为0或异常小
+    if hasattr(self, '_loss_check_counter'):
+        self._loss_check_counter += 1
+    else:
+        self._loss_check_counter = 1
+    
+    if self._loss_check_counter <= 5 or (self._loss_check_counter % 100 == 0):
+        loss_value = loss.item() if isinstance(loss, torch.Tensor) else loss
+        if loss_value == 0.0 or (isinstance(loss_value, float) and abs(loss_value) < 1e-8):
+            logger.warning(f"Step {self._loss_check_counter}: Loss is {loss_value:.10f} (very small or zero). "
+                         f"This might indicate perfect prediction or numerical issues.")
 
     if not return_dict:
         output = (logits,) + outputs[1:]

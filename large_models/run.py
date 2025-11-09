@@ -5,6 +5,7 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 import argparse
+import os
 import time
 import tasks
 from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM, Trainer, HfArgumentParser, Trainer, TrainingArguments, DataCollatorWithPadding, DataCollatorForTokenClassification
@@ -21,8 +22,32 @@ from torch.utils.data import Dataset
 from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel as FSDP
 from metrics import calculate_metric
 from utils import *
-from trainer import OurTrainer
+from trainer import OurTrainer  # 从trainer.py导入OurTrainer
 import random
+# 添加wandb导入
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+    logger.warning("wandb not installed. Install it with 'pip install wandb' to log training metrics.")
+
+# 如果在代码中指定了wandb API密钥，则使用它登录
+if WANDB_AVAILABLE:
+    # 你可以在下面这行直接指定你的API密钥
+    WANDB_API_KEY = "2c1c6c80032e5e17f8435abd8ac073eb227c4c7e"  # 替换为你的实际API密钥
+    if WANDB_API_KEY and WANDB_API_KEY != "your_api_key_here":
+        wandb.login(key=WANDB_API_KEY)
+        logger.info("Successfully logged into wandb using API key from code")
+    else:
+        # 如果没有在代码中指定API密钥，则检查环境变量
+        wandb_api_key = os.environ.get("WANDB_API_KEY")
+        if wandb_api_key:
+            wandb.login(key=wandb_api_key)
+            logger.info("Successfully logged into wandb using API key from environment variable")
+        else:
+            logger.info("No wandb API key found. Please set WANDB_API_KEY in the code, environment variable, or login manually with 'wandb login'.")
+
 
 @dataclass
 class OurArguments(TrainingArguments):
@@ -41,6 +66,7 @@ class OurArguments(TrainingArguments):
     model_name: str = "facebook/opt-125m" # HuggingFace model name
     load_float16: bool = False # load model parameters as float16
     load_bfloat16: bool = False # load model parameters as bfloat16
+    load_float8: bool = False # load model parameters as float8 (FP8 E4M3 format, requires compatible hardware like H100)
     load_int8: bool = False # load model parameters as int8
     max_length: int = 2048 # max length the model can take
     no_auto_device: bool = False # do not load model by auto device; should turn this on when using FSDP
@@ -60,6 +86,11 @@ class OurArguments(TrainingArguments):
 
     # MeZO
     zo_eps: float = 1e-3 # eps in MeZO
+    
+    # ZoAR parameters (from ZoAR-main)
+    opt_name: str = "vanilla" # optimizer name: "vanilla" for MeZO, "zoar" for ZoAR
+    opt_type: str = "adam" # optimizer type: "sgd" or "adam" or "radazo"
+    num_histories: int = 15 # number of histories for ZoAR (only used when opt_name="zoar")
 
     # Prefix tuning
     prefix_tuning: bool = False # whether to use prefix tuning
@@ -103,6 +134,19 @@ class OurArguments(TrainingArguments):
     # Auto saving when interrupted
     save_on_interrupt: bool = False # save model when interrupted (useful for long training)
 
+    # Wandb integration
+    use_wandb: bool = False # whether to use wandb for logging
+    wandb_project: str = "mezo" # wandb project name
+    wandb_run_name: str = "mezo" # wandb run name, if None, it will be generated automatically
+
+    # Memory profiling
+    profile_memory: bool = False # whether to profile memory usage (activations)
+    profile_memory_steps: int = 10 # how often to log memory stats (in steps)
+    log_memory_stats: bool = False # whether to log detailed CUDA memory stats during MeZO
+    memory_gc_threshold: float = 0.2 # trigger torch.cuda.empty_cache() when free/total ratio drops below this value
+    print_memory_summary: bool = False # whether to print detailed torch.cuda.memory_summary() during MeZO training
+    memory_summary_steps: int = 100 # how often to print memory summary (in steps, only when print_memory_summary=True)
+
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -125,13 +169,45 @@ class Framework:
         self.args = args
         self.task = task
         self.model, self.tokenizer = self.load_model()
+        self.memory_profiler = None  # 初始化为 None
+        
+        # 如果启用了显存监控，初始化 MemoryProfiler
+        if self.args.profile_memory:
+            try:
+                from memory_profiler import MemoryProfiler
+                self.memory_profiler = MemoryProfiler(self.model, enabled=True)
+                # 只监控关键层以减少开销
+                attention_layers = [name for name, _ in self.model.named_modules() 
+                                   if 'attn' in name or 'attention' in name or 'lora' in name]
+                if len(attention_layers) > 0:
+                    logger.info(f"Memory profiler: monitoring {len(attention_layers)} attention/LoRA layers")
+                    self.memory_profiler.register_hooks(monitor_layers=attention_layers)
+                else:
+                    logger.info("Memory profiler: monitoring all layers")
+                    self.memory_profiler.register_hooks()
+                logger.info("✅ Memory profiling enabled")
+            except Exception as e:
+                logger.warning(f"Failed to initialize memory profiler: {e}")
+                self.memory_profiler = None
 
 
     def load_model(self):
         """
         Load HuggingFace models
         """
-        with count_time("Loading model with FP%d" % (16 if self.args.load_float16 else 32)):
+        # Determine precision for logging
+        if self.args.load_float8:
+            precision_str = "FP8"
+        elif self.args.load_float16:
+            precision_str = "FP16"
+        elif self.args.load_bfloat16:
+            precision_str = "BF16"
+        elif self.args.load_int8:
+            precision_str = "INT8"
+        else:
+            precision_str = "FP32"
+        
+        with count_time(f"Loading model with {precision_str}"):
             free_in_GB = int(torch.cuda.mem_get_info()[0]/1024**3)
             config = AutoConfig.from_pretrained(self.args.model_name)
             if self.args.untie_emb:
@@ -153,19 +229,82 @@ class Framework:
                 )
             else:
                 # Auto device loading
-                torch_dtype = torch.float32
-                if self.args.load_float16:
+                # Validate that int8 and float8 are not used together
+                if self.args.load_int8 and self.args.load_float8:
+                    logger.warning("Both load_int8 and load_float8 are set. Using int8 and ignoring float8.")
+                    self.args.load_float8 = False
+                
+                # For INT8 quantization, bitsandbytes requires torch_dtype=torch.float16
+                if self.args.load_int8:
+                    torch_dtype = torch.float16
+                    logger.info("Using INT8 quantization (bitsandbytes) with FP16 base dtype.")
+                elif self.args.load_float8:
+                    # Try to use FP8 if available
+                    try:
+                        # Check if FP8 is available (PyTorch 2.1+ with compatible hardware)
+                        if hasattr(torch, 'float8_e4m3fn'):
+                            # Test if FP8 is actually usable (requires H100/H800)
+                            # A800/A100 does not support FP8 natively
+                            try:
+                                if torch.cuda.is_available():
+                                    # Try to create a small FP8 tensor to test hardware support
+                                    test_tensor = torch.tensor([1.0], dtype=torch.float8_e4m3fn, device='cuda')
+                                    del test_tensor
+                                    torch.cuda.empty_cache()
+                                    torch_dtype = torch.float8_e4m3fn
+                                    logger.info("Using FP8 E4M3 format for model loading (detected H100/H800 support)")
+                                else:
+                                    logger.warning("CUDA not available. FP8 requires CUDA-capable GPU. Falling back to FP16.")
+                                    torch_dtype = torch.float16
+                            except (TypeError, RuntimeError) as e:
+                                logger.warning(f"FP8 dtype exists but hardware doesn't support it: {e}")
+                                logger.warning("A800/A100 (Ampere architecture) does not support FP8.")
+                                logger.warning("FP8 requires H100/H800 (Hopper architecture). Falling back to FP16.")
+                                torch_dtype = torch.float16
+                        else:
+                            logger.warning("FP8 not available in this PyTorch version. Falling back to FP16.")
+                            torch_dtype = torch.float16
+                    except Exception as e:
+                        logger.warning(f"FP8 loading failed: {e}. Falling back to FP16.")
+                        torch_dtype = torch.float16
+                elif self.args.load_float16:
                     torch_dtype = torch.float16
                 elif self.args.load_bfloat16:
                     torch_dtype = torch.bfloat16
-                model = AutoModelForCausalLM.from_pretrained(
-                    self.args.model_name,
-                    config=config,
-                    device_map='auto',
-                    torch_dtype=torch_dtype,
-                    max_memory={i: f'{free_in_GB-5}GB' for i in range(torch.cuda.device_count())},
-                    load_in_8bit=self.args.load_int8,
-                )
+                else:
+                    torch_dtype = torch.float32
+                
+                # Prepare model loading arguments
+                model_kwargs = {
+                    "config": config,
+                    "device_map": 'auto',
+                    "max_memory": {i: f'{free_in_GB-5}GB' for i in range(torch.cuda.device_count())},
+                    "load_in_8bit": self.args.load_int8,
+                }
+                
+                # Set torch_dtype (required for all quantizations, including INT8)
+                if torch_dtype is not None:
+                    model_kwargs["torch_dtype"] = torch_dtype
+                
+                # Try to load model, with fallback for FP8 on unsupported hardware
+                try:
+                    model = AutoModelForCausalLM.from_pretrained(
+                        self.args.model_name,
+                        **model_kwargs,
+                    )
+                except (TypeError, RuntimeError) as e:
+                    if self.args.load_float8 and ("Float8" in str(e) or "float8" in str(e).lower() or "storage" in str(e).lower()):
+                        logger.warning(f"FP8 model loading failed: {e}")
+                        logger.warning("This GPU (likely A800/A100) does not support FP8.")
+                        logger.warning("FP8 requires H100/H800 (Hopper architecture). Falling back to FP16.")
+                        # Fallback to FP16
+                        model_kwargs["torch_dtype"] = torch.float16
+                        model = AutoModelForCausalLM.from_pretrained(
+                            self.args.model_name,
+                            **model_kwargs,
+                        )
+                    else:
+                        raise  # Re-raise if it's not an FP8-related error
             model.eval()
 
         # Load tokenizer
@@ -179,13 +318,48 @@ class Framework:
             # LLaMA padding token
             tokenizer.pad_token_id = 0 # technically <unk>
 
+        # Prepare INT8 model for training if needed
+        # This enables gradient computation for INT8 quantized models
+        if self.args.load_int8:
+            logger.info("Preparing INT8 model for training...")
+            try:
+                # Try new API first (peft >= 0.3.0)
+                try:
+                    from peft import prepare_model_for_kbit_training
+                    model = prepare_model_for_kbit_training(model)
+                    logger.info("Successfully prepared INT8 model for training using PEFT (prepare_model_for_kbit_training)")
+                except ImportError:
+                    # Fall back to old API
+                    from peft import prepare_model_for_int8_training
+                    model = prepare_model_for_int8_training(model)
+                    logger.info("Successfully prepared INT8 model for training using PEFT (prepare_model_for_int8_training)")
+            except ImportError:
+                logger.warning("PEFT not available. Install with: uv pip install peft")
+                logger.warning("INT8 training requires PEFT. Installing PEFT is recommended.")
+                # Try manual preparation as fallback
+                logger.info("Attempting manual INT8 preparation...")
+                for name, param in model.named_parameters():
+                    # Enable gradients for LayerNorm and embeddings
+                    if any(key in name.lower() for key in ['layernorm', 'layer_norm', 'embed', 'lm_head']):
+                        param.requires_grad = True
+                    else:
+                        param.requires_grad = False
+            except Exception as e:
+                logger.warning(f"Failed to prepare INT8 model for training: {e}")
+                logger.warning("Attempting fallback preparation...")
+
         # Prefix tuning/LoRA
         if self.args.prefix_tuning:
             from prefix import PrefixTuning
-            PrefixTuning(model, num_prefix=self.args.num_prefix, reparam=not self.args.no_reparam, float16=self.args.load_float16, init_by_real_act=self.args.prefix_init_by_real_act)
+            # For INT8 models, use FP16 for prefix tuning parameters
+            use_float16 = self.args.load_float16 or self.args.load_int8
+            PrefixTuning(model, num_prefix=self.args.num_prefix, reparam=not self.args.no_reparam, float16=use_float16, init_by_real_act=self.args.prefix_init_by_real_act)
         if self.args.lora:
             from lora import LoRA
-            LoRA(model, r=self.args.lora_r, alpha=self.args.lora_alpha, float16=self.args.load_float16)
+            # For INT8 models, LoRA will automatically use FP16 adapters (handled in lora.py)
+            # The float16 parameter is only used for non-INT8 layers
+            use_float16 = self.args.load_float16 or self.args.load_int8
+            LoRA(model, r=self.args.lora_r, alpha=self.args.lora_alpha, float16=use_float16)
 
         if self.args.head_tuning:
             if model.config.model_type == "opt":
@@ -197,6 +371,42 @@ class Framework:
                     p.requires_grad = False
                 else:
                     logger.info(f"Only tuning {n}")
+
+        # For INT8 quantized models, check trainable parameters and report status
+        if self.args.load_int8:
+            logger.info("Checking trainable parameters for INT8 quantized model...")
+            trainable_params = []
+            frozen_params = []
+            trainable_param_count = 0
+            total_param_count = 0
+            
+            for n, p in model.named_parameters():
+                total_param_count += p.numel()
+                if p.requires_grad:
+                    trainable_params.append(n)
+                    trainable_param_count += p.numel()
+                else:
+                    frozen_params.append(n)
+            
+            logger.info(f"Trainable parameter count: {trainable_param_count:,} / {total_param_count:,} ({100*trainable_param_count/total_param_count:.2f}%)")
+            logger.info(f"Number of trainable parameters: {len(trainable_params)}")
+            logger.info(f"Number of frozen parameters: {len(frozen_params)}")
+            
+            # Report trainable parameter names
+            if len(trainable_params) > 0:
+                logger.info(f"Sample trainable parameters: {trainable_params[:10]}")
+            else:
+                logger.warning("WARNING: No trainable parameters found!")
+                logger.warning("This will cause training to fail or loss to remain zero.")
+                if not self.args.lora and not self.args.prefix_tuning:
+                    logger.error("ERROR: INT8 full fine-tuning requires trainable parameters!")
+                    logger.error("Solutions:")
+                    logger.error("  1. Use LoRA: MODE=lora PRECISION=int8")
+                    logger.error("  2. Use Prefix Tuning: MODE=prefix PRECISION=int8")
+                    logger.error("  3. Ensure PEFT is installed: uv pip install peft")
+                else:
+                    logger.error("ERROR: LoRA/Prefix Tuning failed to add trainable parameters!")
+                    logger.error("This is unexpected. Check the implementation.")
 
         return model, tokenizer
 
@@ -411,6 +621,11 @@ class Framework:
             tokenizer=self.tokenizer,
             data_collator=DataCollatorWithPaddingAndNesting(self.tokenizer, pad_to_multiple_of=8) if self.args.train_as_classification else collator(self.tokenizer, pad_to_multiple_of=8),
         )
+        
+        # 将 memory_profiler 传递给 trainer（如果启用）
+        if self.memory_profiler is not None:
+            trainer.memory_profiler = self.memory_profiler
+            logger.info("Memory profiler attached to trainer")
         if self.args.save_on_interrupt:
             trainer.add_callback(SIGUSR1Callback())
 
@@ -428,6 +643,28 @@ class Framework:
             last_checkpoint = self.args.resume_from_checkpoint
 
         trainer.train(resume_from_checkpoint=last_checkpoint) 
+
+        # 保存显存分析报告（如果启用）
+        if self.memory_profiler is not None:
+            try:
+                report_path = os.path.join(self.args.output_dir, "memory_report.txt")
+                self.memory_profiler.save_report(report_path)
+                logger.info(f"✅ Memory profiling report saved to {report_path}")
+                
+                # 打印简要摘要到终端
+                summary = self.memory_profiler.get_activation_summary()
+                total_activation = summary.get('_total_activation_size_mb', 0)
+                logger.info(f"📊 Total activation memory: {total_activation:.2f} MB ({total_activation/1024:.2f} GB)")
+                
+                # 记录到 wandb
+                if self.args.use_wandb and WANDB_AVAILABLE:
+                    wandb.log({
+                        "memory/total_activation_gb": total_activation / 1024,
+                        "memory/final_allocated_gb": torch.cuda.memory_allocated() / (1024**3) if torch.cuda.is_available() else 0,
+                        "memory/peak_allocated_gb": torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0,
+                    })
+            except Exception as e:
+                logger.warning(f"Failed to save memory report: {e}")
 
         # Explicitly save the model
         if self.args.save_model:
@@ -463,6 +700,22 @@ def result_file_tag(args):
 def main():
     args = parse_args()
 
+    # 调试信息
+    print(f"use_wandb: {args.use_wandb}")
+    print(f"WANDB_AVAILABLE: {WANDB_AVAILABLE}")
+
+    # 初始化wandb
+    if args.use_wandb and WANDB_AVAILABLE:
+        logger.info(f"Initializing wandb with project: {args.wandb_project}, run name: {args.wandb_run_name}")
+        wandb.init(
+            project=args.wandb_project,
+            name=args.wandb_run_name,
+            config=vars(args)
+        )
+        logger.info(f"wandb initialized. Project: {wandb.run.project}, Run: {wandb.run.name}")
+    elif args.use_wandb and not WANDB_AVAILABLE:
+        logger.warning("wandb is enabled but not available. Please install it with 'pip install wandb'")
+    
     set_seed(args.seed)
     task = get_task(args.task_name)
     train_sets = task.sample_train_sets(num_train=args.num_train, num_dev=args.num_dev, num_eval=args.num_eval, num_train_sets=args.num_train_sets, seed=args.train_set_seed)
@@ -498,6 +751,10 @@ def main():
                         dev_metrics = framework.evaluate([], dev_samples) 
                         for m in dev_metrics:
                             metrics["dev_" + m] = dev_metrics[m]
+                    
+                    # 记录评估指标到wandb
+                    if args.use_wandb and WANDB_AVAILABLE:
+                        wandb.log(metrics)
             else:
                 assert args.num_dev is None
                 # Zero-shot / in-context learning
@@ -508,6 +765,10 @@ def main():
                 logger.info(metrics)
                 if args.local_rank <= 0:
                     write_metrics_to_file(metrics, "result/" +  result_file_tag(args) + f"-trainset{train_set_id}.json" if args.result_file is None else args.result_file)
+                
+                # 记录最终指标到wandb
+                if args.use_wandb and WANDB_AVAILABLE:
+                    wandb.log(metrics)
 
     else:
         # For each eval sample, there is a training set. no training is allowed
@@ -522,6 +783,15 @@ def main():
         logger.info(metrics)
         if args.local_rank <= 0:
             write_metrics_to_file(metrics, "result/" + result_file_tag(args) + "-onetrainpereval.json" if args.result_file is None else args.result_file)
+        
+        # 记录ICL指标到wandb
+        if args.use_wandb and WANDB_AVAILABLE:
+            wandb.log(metrics)
+
+    # 结束wandb会话
+    if args.use_wandb and WANDB_AVAILABLE:
+        wandb.finish()
+
 
 if __name__ == "__main__": 
     main()
